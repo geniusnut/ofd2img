@@ -2,10 +2,11 @@ import sys
 
 import zipfile
 
-from flask import Flask, request, send_file
+from flask import Flask, jsonify, request, send_file
 
 sys.path.append("/root/ofd2img")
 from core.document import OFDFile
+from core.errors import OFDConversionError
 
 app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False
@@ -16,8 +17,23 @@ def convert():
     print("Posted file: {}".format(request.files['file']))
     storage = request.files['file']
 
-    doc = OFDFile(storage)
-    paths = doc.draw_document()
+    try:
+        doc = OFDFile(storage)
+        paths = doc.draw_document()
+        if not paths:
+            raise OFDConversionError("未生成任何页面图片")
+    except Exception as e:
+        print("OFD convert failed: {}".format(e))
+        return (
+            jsonify(
+                {
+                    "code": "CONVERT_FAILED",
+                    "message": "转换失败",
+                    "detail": str(e),
+                }
+            ),
+            422,
+        )
     print(paths)
     d = {'data': ''}
     zip_path = storage.filename.replace('.ofd', '') + '.zip'

@@ -19,7 +19,7 @@ def process_ofd_file(file_path, output_path=None):
             print(f"  Output: {result}")
         return True
     except Exception as e:
-        print(f"✗ Error processing {file_path}: {e}", file=sys.stderr)
+        print(f"✗ 转换失败 {file_path}: {e}", file=sys.stderr)
         return False
 
 

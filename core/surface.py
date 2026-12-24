@@ -1,7 +1,9 @@
 from math import pi, sin, cos, hypot, atan2, radians
 import re
+import unicodedata
 import gi
 
+from .errors import OFDConversionError
 from .resources import Fonts, Images, DrawParams, DrawParam
 
 gi.require_version("Gtk", "3.0")
@@ -202,19 +204,87 @@ def _path_bbox(path):
     return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
 
 
-def _trans_Delta(elements, scale=SCALE_192):
+def _parse_delta(value):
+    """Parse an OFD DeltaX/DeltaY array (supports the ``g n value`` syntax)."""
+    if value is None:
+        return None
+    tokens = value.split()
+    if not tokens:
+        return None
     parsed = []
-    elements.reverse()
-    while elements:
-        e = elements.pop()
-        if e == "g":
-            c = int(elements.pop())
-            v = float(elements.pop())
-            parsed += c * [v * scale]
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "g":
+            if i + 2 >= len(tokens):
+                raise OFDConversionError(f"非法的 Delta 数组: {value!r}")
+            count = int(tokens[i + 1])
+            if count < 0:
+                raise OFDConversionError(f"非法的 Delta 重复次数: {value!r}")
+            parsed.extend([float(tokens[i + 2])] * count)
+            i += 3
         else:
-            parsed.append(float(e) * scale)
-    # print('_trans_Delta', elements, parsed)
+            parsed.append(float(token))
+            i += 1
     return parsed
+
+
+def _is_wide_char(char):
+    return unicodedata.east_asian_width(char) in ("W", "F")
+
+
+def _delta_offsets(text, delta, size=0.0):
+    """Return the offset of each character from a single Delta array.
+
+    In OFD each value is the offset between a character and the previous
+    one, therefore the first character sits at offset 0. Some generators
+    append an extra trailing value after the last character (usually the
+    line-return, e.g. ``g 21 3.175 -66.675`` on a 22-character name); that
+    value must not move the last character back to the line start.
+
+    A few generators instead write one leading offset followed by one gap
+    per character (length == number of characters). A wide first glyph
+    whose first value is much smaller than its em size is treated as that
+    leading offset.
+    """
+    n = len(text)
+    if n == 0:
+        return []
+    if not delta:
+        return [0.0] * n
+
+    leading = False
+    if n > 1 and len(delta) >= n and size > 0:
+        expected = size if _is_wide_char(text[0]) else size / 2.0
+        if 0 < delta[0] < expected * 0.75:
+            leading = True
+
+    if leading:
+        offsets = [delta[0]]
+        for idx in range(1, n):
+            gap = delta[idx] if idx < len(delta) else delta[-1]
+            offsets.append(offsets[-1] + gap)
+        return offsets
+
+    gaps = list(delta[: n - 1])
+    if len(gaps) < n - 1 and gaps:
+        gaps.extend([gaps[-1]] * (n - 1 - len(gaps)))
+    offsets = [0.0]
+    current = 0.0
+    for gap in gaps:
+        current += gap
+        offsets.append(current)
+    return offsets
+
+
+_OFD_ESCAPE_RE = re.compile(r"\\([0-9A-Fa-f]{4})")
+
+
+def _decode_text(text):
+    """Decode the ``\\XXXX`` escapes allowed in OFD TextCode content."""
+    if not text:
+        return ""
+    return _OFD_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
 
 
 layer_draw: DrawParam = DrawParam()
@@ -347,69 +417,57 @@ def cairo_text(cr: cairo.Context, node):
             float(i) / 255.0 for i in node["StrokeColor"].attr["Value"].split(" ")
         ]
 
-    TextCode = node["TextCode"]
-    text = TextCode.text
-    if not text:  # empty placeholder TextCode, nothing to draw
+    text_codes = node.get("TextCode")
+    if text_codes is None:
         return
-    # print(f'cario text {text}, {font_id}')
+    if not isinstance(text_codes, list):
+        text_codes = [text_codes]
 
-    deltaX = None
-    deltaY = None
-    if "DeltaX" in TextCode.attr:
-        parts = [e for e in TextCode.attr["DeltaX"].split(" ") if e]
-        deltaX = _trans_Delta(parts, scale=1) if parts else None
-    leading = (
-        deltaX is not None and len(deltaX) == len(text) and len(text) > 1
-    )  # one DeltaX per char: first value = width of a hidden leading glyph
-    if deltaX and not leading and len(deltaX) + 1 != len(text):
-        # raise Exception(f'{text} TextCode DeltaX 与字符个数不符')
-        deltaX = deltaX[: len(text) - 1]
-    if deltaX and not leading and len(deltaX) < len(text) - 1:
-        deltaX.extend([deltaX[-1]] * (len(text) - 1 - len(deltaX)))
+    size = float(node.attr.get("Size", 0) or 0)
+    # X/Y of later TextCode elements default to the previous one.
+    last_x, last_y = 0.0, 0.0
+    for TextCode in text_codes:
+        text = _decode_text(TextCode.text)
+        if not text:  # empty placeholder TextCode, nothing to draw
+            continue
 
-    if "DeltaY" in TextCode.attr:
-        parts = [e for e in TextCode.attr["DeltaY"].split(" ") if e]
-        deltaY = _trans_Delta(parts, scale=1) if parts else None
-    if deltaY and len(deltaY) + 1 != len(text):
-        # raise Exception(f'{text} TextCode DeltaY 与字符个数不符')
-        deltaY = deltaY[: len(text) - 1]
-    if deltaY and len(deltaY) < len(text) - 1:
-        deltaY.extend([deltaY[-1]] * (len(text) - 1 - len(deltaY)))
+        X = float(TextCode.attr["X"]) if "X" in TextCode.attr else last_x
+        Y = float(TextCode.attr["Y"]) if "Y" in TextCode.attr else last_y
+        last_x, last_y = X, Y
 
-    X = float(TextCode.attr["X"])
-    Y = float(TextCode.attr["Y"])
-    for idx, rune in enumerate(text):
-        cr.save()
-        # cr.identity_matrix()
-        # cr.scale(SCALE_128, SCALE_128)
-        # Create Pango context and layout
-        font_map = PangoCairo.font_map_get_default()
-        pango_context = font_map.create_context()
-        layout = Pango.Layout.new(pango_context)
-        layout.set_text(rune, -1)
-        # print(font_family, rune)
-        desc = Pango.FontDescription.from_string(f"{font_family} {font_size}")
-        layout.set_font_description(desc)
+        # Delta values are inter-character offsets. Do not reorder or
+        # re-concatenate the text, and keep the original line breaks encoded
+        # by negative DeltaX / positive DeltaY in the arrays.
+        offsets_x = _delta_offsets(
+            text, _parse_delta(TextCode.attr.get("DeltaX")), size
+        )
+        offsets_y = _delta_offsets(
+            text, _parse_delta(TextCode.attr.get("DeltaY")), 0.0
+        )
 
-        ink_rect, logical_rect = layout.get_pixel_extents()
-        r_w, r_h = layout.get_size()
-        baseline = layout.get_baseline() / Pango.SCALE
-        # print(f'{rune}, baseline: {baseline}, X:{X}, Y:{Y} Boundary:{boundary}')
+        for offset_x, offset_y, rune in zip(offsets_x, offsets_y, text):
+            if rune == "¤":
+                # OFD placeholder: occupies a character position but has no
+                # glyph of its own.
+                continue
+            cr.save()
+            # Create Pango context and layout
+            font_map = PangoCairo.font_map_get_default()
+            pango_context = font_map.create_context()
+            layout = Pango.Layout.new(pango_context)
+            layout.set_text(rune, -1)
+            desc = Pango.FontDescription.from_string(f"{font_family} {font_size}")
+            layout.set_font_description(desc)
 
-        offset_x = sum(deltaX[: idx + 1]) if leading else (sum(deltaX[:idx]) if deltaX else 0)
-        offset_y = sum(deltaY[:idx]) if deltaY else 0
-        # cr.move_to(boundary[0] + offset_x, boundary[1] + offset_y)
-        cr.move_to(boundary[0], boundary[1])
-        if ctm:
-            matrix = cr.get_matrix().multiply(cairo.Matrix(*ctm))
-            cr.set_matrix(matrix)
-        cr.rel_move_to(X + offset_x, Y + offset_y)
+            cr.move_to(boundary[0], boundary[1])
+            if ctm:
+                matrix = cr.get_matrix().multiply(cairo.Matrix(*ctm))
+                cr.set_matrix(matrix)
+            cr.rel_move_to(X + offset_x, Y + offset_y)
 
-        cr.set_source_rgb(*fillColor)
-        # PangoCairo.show_layout(cr, layout)
-        PangoCairo.show_layout_line(cr, layout.get_line(0))
-        cr.restore()
-    pass
+            cr.set_source_rgb(*fillColor)
+            PangoCairo.show_layout_line(cr, layout.get_line(0))
+            cr.restore()
 
 
 def cairo_image(cr: cairo.Context, node):
@@ -420,6 +478,8 @@ def cairo_image(cr: cairo.Context, node):
     if "CTM" in node.attr:
         ctm = [float(i) for i in node.attr["CTM"].split(" ")]
     img_surface = get_res_image(resource_id).get_cairo_surface()
+    if img_surface is None:
+        raise OFDConversionError(f"图片资源 {resource_id} 不存在或无法解码")
     cr.save()
     x, y = boundary[0], boundary[1]
     width = cr.get_matrix().xx * boundary[2]

@@ -2,6 +2,10 @@ import platform
 import gi
 import os
 
+from PIL import Image as PILImage
+
+from .errors import OFDConversionError
+
 gi.require_version("Gtk", "3.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import PangoCairo
@@ -109,11 +113,16 @@ class Image(MultiMedia):
             x_path = _zf.extract(jb2_path, tmp_folder)
             png_path = x_path.replace(".jb2", ".png")
             if platform.system() == "Windows":
-                Popen(["./bin/jbig2dec", "-o", png_path, x_path], stdout=PIPE)
+                proc = Popen(["./bin/jbig2dec", "-o", png_path, x_path], stdout=PIPE)
             else:
-                Popen(["jbig2dec", "-o", png_path, x_path], stdout=PIPE)
+                proc = Popen(["jbig2dec", "-o", png_path, x_path], stdout=PIPE)
+            proc.wait()
+            if proc.returncode != 0 or not os.path.exists(png_path):
+                raise OFDConversionError(
+                    f"JBIG2 图片资源 {self.location} 解码失败"
+                )
             self.png_location = png_path
-        elif suffix == "png":
+        elif suffix in ("png", "jpg", "jpeg"):
             png_path = find_in_zip(_zf, location_variants)
             if not png_path:
                 raise FileNotFoundError(
@@ -121,7 +130,18 @@ class Image(MultiMedia):
                 )
             tmp_folder = os.path.basename(_zf.filename).replace(".ofd", "")
             x_path = _zf.extract(png_path, tmp_folder)
-            self.png_location = x_path
+            # Normalize to PNG. Some generators name a PNG file with a .jpg
+            # suffix (and real JPEG resources also need decoding first).
+            try:
+                with PILImage.open(x_path) as img:
+                    rgba = img.convert("RGBA")
+                out_path = os.path.splitext(x_path)[0] + ".png"
+                rgba.save(out_path, format="PNG")
+            except Exception as e:
+                raise OFDConversionError(
+                    f"图片资源 {self.location} 解码失败: {e}"
+                ) from e
+            self.png_location = out_path
 
     def get_cairo_surface(self):
         if self.png_location:

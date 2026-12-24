@@ -7,6 +7,7 @@ import cssselect2
 from defusedxml import ElementTree
 
 from .constants import UNITS
+from .errors import OFDConversionError
 from .resources import (
     res_add_font,
     res_add_multimedia,
@@ -190,10 +191,9 @@ class OFDDocument(object):
             try:
                 RESOURCE_TAGS[node.tag](node, self._zf)
             except Exception as e:
-                # Error in point parsing, do nothing
-                print_node_recursive(node)
-                print(traceback.format_exc())
-                pass
+                raise OFDConversionError(
+                    f"解析资源 {node.tag} 失败 (ID={node.attr.get('ID')}): {e}"
+                ) from e
             return  # no need to go deeper
 
         for child in node.children:
@@ -243,11 +243,12 @@ class Surface(object):
         if node.tag in CAIRO_TAGS:
             try:
                 CAIRO_TAGS[node.tag](cr, node)
+            except OFDConversionError:
+                raise
             except Exception as e:
-                # Error in point parsing, do nothing
-                print_node_recursive(node)
-                print(traceback.format_exc())
-                pass
+                raise OFDConversionError(
+                    f"渲染 {node.tag} 失败 (ID={node.attr.get('ID')}): {e}"
+                ) from e
             return  # no need to go deeper
         if node.tag == "Appearance":
             boundary = (
@@ -266,9 +267,9 @@ class Surface(object):
             try:
                 cairo_layer(node)
             except Exception as e:
-                # Error in point parsing, do nothing
-                print_node_recursive(node)
-                print(traceback.format_exc())
+                raise OFDConversionError(
+                    f"解析图层失败 (ID={node.attr.get('ID')}): {e}"
+                ) from e
 
         for child in node.children:
             # Only draw known tags
