@@ -187,6 +187,8 @@ class OFDDocument(object):
             self._parse_res_node(node)
 
     def _parse_res_node(self, node):
+        if node is None:
+            return
         if node.tag in RESOURCE_TAGS:
             try:
                 RESOURCE_TAGS[node.tag](node, self._zf)
@@ -216,7 +218,7 @@ class OFDPage(object):
         self.page_id = page_id
         self.name = f"{parent.name}_{name}"
         self.physical_box = self.parent.physical_box
-        if "Area" in page_node and "PhysicalBox" in page_node["Area"]:
+        if page_node and "Area" in page_node and "PhysicalBox" in page_node["Area"]:
             self.physical_box = [
                 float(i) for i in page_node["Area"]["PhysicalBox"].text.split(" ")
             ]
@@ -239,6 +241,8 @@ class Surface(object):
         return self.dpi * UNITS["mm"]
 
     def cairo_draw(self, cr, node):
+        if node is None:
+            return
         # Only draw known tags
         if node.tag in CAIRO_TAGS:
             try:
